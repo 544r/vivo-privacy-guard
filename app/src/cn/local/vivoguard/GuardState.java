@@ -35,9 +35,14 @@ final class GuardState {
     }
     boolean active() { return "1".equals(status.get("ACTIVE")); }
     boolean enabled(String key) { return Boolean.TRUE.equals(config.get(key)); }
+    boolean needsDaemon() {
+        // Older backends still require their original all-function loop.
+        return !"on-demand".equals(status.get("MAINTENANCE")) || enabled("UPDATE_PAUSE");
+    }
     boolean healthy() {
         return active() && "ok".equals(status.get("CHECK"))
-            && "running".equals(status.get("DAEMON")) && "installed".equals(status.get("BOOT"));
+            && (!needsDaemon() || "running".equals(status.get("DAEMON")))
+            && "installed".equals(status.get("BOOT"));
     }
     boolean allOff() { return !enabled("MASTER_ENABLE") && !enabled("UPDATE_PAUSE") && !enabled("SCAN_ENABLE"); }
     boolean hasLegacy() {

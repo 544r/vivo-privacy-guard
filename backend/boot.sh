@@ -8,4 +8,4 @@ while [ "$(getprop sys.boot_completed)" != 1 ] && [ "$i" -lt 180 ]; do
 done
 [ "$(getprop sys.boot_completed)" = 1 ] || exit 1
 [ -f "$BASE/active" ] || exit 0
-"$BASE/guardd" start
+"$BASE/guardd" exec boot

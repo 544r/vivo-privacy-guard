@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, shutil, subprocess, tempfile, time, unittest
+import hashlib, json, os, shutil, subprocess, tempfile, time, unittest
 from pathlib import Path
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -24,7 +24,7 @@ class BackendTests(unittest.TestCase):
         self.put_model(json.loads(json.dumps(BASE_MODEL)))
         for name in ('backend.sh','migration.sh'):
             p=self.base/name;s=p.read_text().replace('BASE=/data/adb/vivo_guard_toolbox',f'BASE={self.base}').replace('MODS=/data/adb/modules',f'MODS={self.mods}').replace('SERVICE=/data/adb/service.d',f'SERVICE={self.service}').replace('[ "$(id -u)" = 0 ] || exit 77',':').replace('/system/bin/sh','/bin/sh');p.write_text(s)
-        (self.base/'guardd').write_text('#!/bin/sh\ncase "$1" in status) echo DAEMON=stopped;; *) :;; esac\n');(self.base/'guardd').chmod(0o700)
+        (self.base/'guardd').write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$VG_TEST_BASE/guardd-calls"\ncase "$1" in status) echo DAEMON=stopped;; *) :;; esac\n');(self.base/'guardd').chmod(0o700)
         self.conf=dict(line.split('=',1) for line in (self.base/'default.conf').read_text().splitlines())
         self.save_conf()
     def tearDown(self):self.tmp.cleanup()
@@ -157,6 +157,113 @@ class BackendTests(unittest.TestCase):
         self.assertNotEqual(self.cli('rollback',ok=False).returncode,0)
         self.assertEqual((self.base/'config.conf').read_text(),before)
         self.assertTrue((self.base/'active').exists())
+    def test_periodic_pass_only_reads_six_update_settings(self):
+        self.conf.update(MASTER_ENABLE='1',SCAN_ENABLE='1',UPDATE_PAUSE='1');self.save_conf()
+        (self.base/'active').touch();self.cli('reconcile')
+        m=self.model();m['calls']=[];m['plans']=[];self.put_model(m)
+        before=(self.state/'last-time').read_bytes();self.cli('update-tick')
+        calls=self.model()['calls'];self.assertEqual(len(calls),6)
+        self.assertTrue(all(c[0:2]==['settings','get'] for c in calls),calls)
+        self.assertFalse(self.model()['plans']);self.assertEqual((self.state/'last-time').read_bytes(),before)
+    def test_periodic_pass_repairs_update_only_and_verifies_write(self):
+        self.conf.update(MASTER_ENABLE='1',SCAN_ENABLE='1',UPDATE_PAUSE='1');self.save_conf()
+        (self.base/'active').touch();self.cli('reconcile')
+        m=self.model();m['settings']['global:vivo_update_available']='1';m['components'][SCAN]='enabled'
+        m['fw']['iptables']['filter']['VG_PRIV']=[];m['calls']=[];m['plans']=[];self.put_model(m)
+        self.cli('update-tick');m=self.model()
+        self.assertEqual(m['settings']['global:vivo_update_available'],'0')
+        self.assertEqual(m['components'][SCAN],'enabled');self.assertEqual(m['fw']['iptables']['filter']['VG_PRIV'],[])
+        self.assertTrue(all(c[0]=='settings' for c in m['calls']))
+        self.assertEqual(sum(c[1]=='put' for c in m['calls']),1)
+        self.assertEqual(sum(c[1]=='get' for c in m['calls']),7)
+    def test_periodic_pass_reports_denied_or_ignored_update_write(self):
+        self.conf['UPDATE_PAUSE']='1';self.save_conf();(self.base/'active').touch();self.cli('reconcile')
+        for mode in ('deny_setting','ignore_setting'):
+            m=self.model();m.pop('deny_setting',None);m.pop('ignore_setting',None)
+            m['settings']['global:vivo_update_available']='1';m[mode]='global:vivo_update_available';self.put_model(m)
+            self.assertNotEqual(self.cli('update-tick',ok=False).returncode,0)
+            self.assertEqual(self.model()['settings']['global:vivo_update_available'],'1')
+    def test_periodic_pass_off_or_inactive_does_no_system_work(self):
+        for active,enabled in ((True,'0'),(False,'1')):
+            self.conf['UPDATE_PAUSE']=enabled;self.save_conf()
+            if active:(self.base/'active').touch()
+            else:(self.base/'active').unlink(missing_ok=True)
+            m=self.model();m['calls']=[];self.put_model(m);self.cli('update-tick')
+            self.assertFalse(self.model()['calls'])
+    def test_boot_restores_all_without_starting_periodic_full_pass(self):
+        self.conf.update(MASTER_ENABLE='1',SCAN_ENABLE='1',UPDATE_PAUSE='0');self.save_conf();(self.base/'active').touch()
+        before=(self.base/'config.conf').read_bytes();self.cli('boot')
+        self.assertEqual(self.model()['components'][SCAN],'disabled')
+        self.assertTrue(self.model()['fw']['iptables']['filter']['VG_PRIV'])
+        self.assertEqual((self.base/'config.conf').read_bytes(),before)
+        self.assertEqual((self.base/'guardd-calls').read_text(),'sync\n')
+        self.assertIn('MAINTENANCE=on-demand',self.cli('status').stdout)
+    def stage_install(self):
+        stage=self.base/('update-'+'d'*32);stage.mkdir(mode=0o700)
+        names=('guardd','backend.sh','lib.sh','migration.sh','boot.sh','install.sh','default.conf','legacy-hashes.txt')
+        for name in names:shutil.copyfile(self.base/name,stage/name)
+        installer=stage/'install.sh'
+        installer.write_text(installer.read_text().replace('SERVICE=/data/adb/service.d',f'SERVICE={self.service}').replace('INSTALL_SHELL=/system/bin/sh','INSTALL_SHELL=/bin/sh'))
+        hashes=''.join(hashlib.sha256((stage/name).read_bytes()).hexdigest()+'  '+name+'\n' for name in names)
+        (stage/'payload.sha256').write_text(hashes);(self.base/'install.marker').write_text('1\n')
+        return stage
+    def install(self,stage,ok=True):
+        p=subprocess.run(['sh',str(stage/'install.sh'),str(stage)],env=self.env,capture_output=True,text=True,timeout=30)
+        if ok:self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+        return p
+    def test_payload_upgrade_keeps_choices_and_original_baselines(self):
+        self.conf.update(MASTER_ENABLE='1',SCAN_ENABLE='1',UPDATE_PAUSE='1');self.save_conf();(self.base/'active').touch();self.cli('repair')
+        stage=self.stage_install();self.old_boot='# previous known boot entry\n'
+        (self.base/'boot.sh').write_text(self.old_boot);(self.service/'vivo-guard-toolbox.sh').write_text(self.old_boot)
+        before=(self.base/'config.conf').read_bytes()
+        baselines={p.name:p.read_bytes() for p in self.state.iterdir() if p.name.endswith('.baseline') or p.name.startswith('setting.')}
+        self.install(stage)
+        self.assertEqual((self.base/'config.conf').read_bytes(),before)
+        self.assertEqual({n:(self.state/n).read_bytes() for n in baselines},baselines)
+        self.assertEqual((self.service/'vivo-guard-toolbox.sh').read_bytes(),(stage/'boot.sh').read_bytes())
+        self.assertIn('CHECK=ok',self.cli('status').stdout)
+    def test_payload_upgrade_failure_rolls_back_code_and_keeps_config(self):
+        self.conf.update(MASTER_ENABLE='1',SCAN_ENABLE='1');self.save_conf();(self.base/'active').touch();self.cli('repair')
+        stage=self.stage_install()
+        old=(self.base/'backend.sh').read_text()+'\n# old version\n';(self.base/'backend.sh').write_text(old)
+        before=(self.base/'config.conf').read_bytes();m=self.model();m['components'][SCAN]='enabled';m['deny_component']=SCAN;self.put_model(m)
+        self.assertNotEqual(self.install(stage,ok=False).returncode,0)
+        self.assertEqual((self.base/'backend.sh').read_text(),old)
+        self.assertEqual((self.base/'config.conf').read_bytes(),before)
+        self.assertTrue((self.state/'scan_receiver.baseline').exists())
+    def test_payload_upgrade_rejects_corruption_before_stopping_old_code(self):
+        stage=self.stage_install();(stage/'backend.sh').write_text('corrupt\n')
+        self.assertNotEqual(self.install(stage,ok=False).returncode,0)
+        self.assertFalse((self.base/'guardd-calls').exists())
+    def test_fresh_payload_install_does_not_enable_any_protection(self):
+        stage=self.stage_install();(self.base/'config.conf').unlink()
+        self.install(stage)
+        self.assertFalse((self.base/'active').exists());self.assertFalse((self.base/'config.conf').exists())
+        self.assertFalse(self.model()['calls']);self.assertFalse(self.model()['plans'])
+        self.assertFalse((self.service/'vivo-guard-toolbox.sh').exists())
+    def test_payload_upgrade_preserves_foreign_boot_script(self):
+        stage=self.stage_install();boot=self.service/'vivo-guard-toolbox.sh';boot.write_text('# externally modified\n')
+        self.assertNotEqual(self.install(stage,ok=False).returncode,0)
+        self.assertEqual(boot.read_text(),'# externally modified\n');self.assertFalse((self.base/'guardd-calls').exists())
+    def test_native_upgrade_restarts_updater_then_stops_when_disabled(self):
+        # Exercise the real shared lock and process replacement, not only the
+        # shell install transaction tested above. All Android commands are mocks.
+        subprocess.run(['cc','-std=c11','-DVG_TEST','-Wall','-Wextra','-Werror','-O2',str(ROOT/'native/guardd.c'),'-o',str(self.base/'guardd')],check=True)
+        native=lambda *args,exe=None:subprocess.run([str(exe or self.base/'guardd'),*args],env=self.env,capture_output=True,text=True,timeout=30)
+        self.conf.update(MASTER_ENABLE='1',SCAN_ENABLE='1',UPDATE_PAUSE='1');self.save_conf();(self.base/'active').touch()
+        try:
+            self.cli('repair');before_status=native('status').stdout;self.assertIn('DAEMON=running',before_status)
+            before=(self.base/'config.conf').read_bytes();stage=self.stage_install();(stage/'guardd').chmod(0o700)
+            for p in stage.iterdir():
+                if p.name!='guardd':p.chmod(0o600)
+            r=native('install',str(stage),exe=stage/'guardd');self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            after_status=native('status').stdout;self.assertIn('DAEMON=running',after_status)
+            self.assertNotEqual(before_status,after_status);self.assertEqual((self.base/'config.conf').read_bytes(),before)
+            req=self.base/('request-'+'e'*32+'.conf');req.write_text(before.decode().replace('UPDATE_PAUSE=1','UPDATE_PAUSE=0'))
+            r=native('exec','apply',str(req));self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+            self.assertIn('DAEMON=stopped',native('status').stdout)
+            self.assertIn('CHECK=ok',self.cli('status').stdout)
+        finally:native('stop')
 
 if __name__=='__main__':
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(BackendTests)

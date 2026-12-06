@@ -32,7 +32,7 @@ static int open_lock(const char *name) {
     return open(buf, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
 }
 static long long mono(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec; }
-static int execute(int argc, char **argv, bool waitlock) {
+static int execute_script(const char *script, int argc, char **argv, bool waitlock) {
     int fd = open_lock("operation.lock");
     if (fd < 0) return 71;
     long long until = mono() + (waitlock ? 15 : 0);
@@ -40,10 +40,9 @@ static int execute(int argc, char **argv, bool waitlock) {
         if (errno != EWOULDBLOCK || mono() >= until || stopping) { close(fd); return 75; }
         usleep(100000);
     }
-    char script[PATH_MAX]; path(script, "backend.sh");
     char **args = calloc((size_t)argc + 3, sizeof(char *));
     if (!args) { close(fd); return 71; }
-    args[0] = SH; args[1] = script;
+    args[0] = SH; args[1] = (char *)script;
     for (int i = 0; i < argc; i++) args[i + 2] = argv[i];
     pid_t child = fork();
     if (child == 0) {
@@ -69,6 +68,10 @@ static int execute(int argc, char **argv, bool waitlock) {
     }
     close(fd); return result;
 }
+static int execute(int argc, char **argv, bool waitlock) {
+    char script[PATH_MAX]; path(script, "backend.sh");
+    return execute_script(script, argc, argv, waitlock);
+}
 static pid_t daemon_pid(void) {
     int fd = open_lock("daemon.lock");
     if (fd < 0) return 0;
@@ -86,9 +89,14 @@ static pid_t daemon_pid(void) {
     return (pid_t)value;
 }
 static int interval(void) {
-    char buf[PATH_MAX], line[96]; path(buf, "config.conf");
-    FILE *f = fopen(buf, "r"); int seconds = 300;
+    char buf[PATH_MAX], line[96]; path(buf, "active");
+    if (access(buf, F_OK)) return 0;
+    path(buf, "config.conf");
+    FILE *f = fopen(buf, "r"); int seconds = 0;
     if (f) { while (fgets(line, sizeof(line), f)) if (!strcmp(line, "UPDATE_PAUSE=1\n")) seconds = 60; fclose(f); }
+#ifdef VG_TEST
+    if (seconds && getenv("VG_TEST_INTERVAL")) seconds = 2;
+#endif
     return seconds;
 }
 static int run_daemon(int notify_fd) {
@@ -103,14 +111,13 @@ static int run_daemon(int notify_fd) {
     if (!f) { close(fd); return 71; }
     fprintf(f, "%ld\n", (long)getpid()); fclose(f);
     if (notify_fd >= 0) { (void)!write(notify_fd, "1", 1); close(notify_fd); }
-    int failures = 0;
+    int failures = 0, result = 0;
+    // Explicit apply/boot already performs a full transaction. Wait before
+    // the first periodic pass; only mutable updater settings need polling.
     while (!stopping) {
-        waking = 0;
-        path(buf, "active"); if (access(buf, F_OK)) break;
-        char *arg[] = {"reconcile"};
-        int result = execute(1, arg, false);
-        if (result && result != 75) failures++; else if (!result) failures = 0;
-        int seconds = result == 75 ? 3 : interval();
+        int seconds = interval();
+        if (!seconds) break;
+        if (result == 75) seconds = 3;
         if (failures) { int shift = failures > 5 ? 5 : failures; seconds *= 1 << shift; if (seconds > 1800) seconds = 1800; }
         long long next = mono() + seconds;
         sigset_t signals, oldmask;
@@ -125,10 +132,16 @@ static int run_daemon(int notify_fd) {
             if (sig > 0) on_signal(sig);
         }
         sigprocmask(SIG_SETMASK, &oldmask, NULL);
+        if (stopping || !interval()) break;
+        waking = 0;
+        char *arg[] = {"update-tick"};
+        result = execute(1, arg, false);
+        if (result && result != 75) failures++; else if (!result) failures = 0;
     }
     path(buf, "daemon.pid"); unlink(buf); close(fd); return 0;
 }
 static int start_daemon(void) {
+    if (!interval()) return 0;
     if (daemon_pid()) return 0;
     int p[2]; if (pipe2(p, O_CLOEXEC)) return 71;
     pid_t c = fork();
@@ -144,6 +157,26 @@ static int start_daemon(void) {
     close(p[1]); int status; while (waitpid(c, &status, 0) < 0 && errno == EINTR) {}
     char b = 0; ssize_t n = read(p[0], &b, 1); close(p[0]);
     return n == 1 && (b == '1' || b == '0') ? 0 : 71;
+}
+static int stop_daemon(void) {
+    pid_t p = daemon_pid(); if (!p) return 0;
+    if (kill(p, SIGTERM)) return 71;
+    for (int i = 0; i < 60; i++) { if (!daemon_pid()) return 0; usleep(100000); }
+    return 75;
+}
+static int install_payload(const char *stage) {
+    // The APK stages only its own payload in a private root-owned directory.
+    // Reuse the operation lock so upgrades cannot overlap apply/restore.
+    char prefix[PATH_MAX], script[PATH_MAX]; struct stat st;
+    path(prefix, "update-"); size_t n = strlen(prefix);
+    if (strncmp(stage, prefix, n) || strlen(stage + n) != 32) return 64;
+    for (const char *p = stage + n; *p; p++)
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) return 64;
+    if (lstat(stage, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) return 77;
+    if (snprintf(script, sizeof(script), "%s/install.sh", stage) >= (int)sizeof(script)) return 64;
+    if (lstat(script, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077)) return 77;
+    char *args[] = {(char *)stage};
+    return execute_script(script, 1, args, true);
 }
 int main(int argc, char **argv) {
 #ifdef VG_TEST
@@ -163,12 +196,9 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "start")) return start_daemon();
     if (!strcmp(argv[1], "status")) { pid_t p = daemon_pid(); printf("DAEMON=%s\nPID=%ld\n", p ? "running" : "stopped", (long)p); return 0; }
     if (!strcmp(argv[1], "wake")) { pid_t p = daemon_pid(); if (p) kill(p, SIGUSR1); return 0; }
-    if (!strcmp(argv[1], "stop")) {
-        pid_t p = daemon_pid(); if (!p) return 0;
-        if (kill(p, SIGTERM)) return 71;
-        for (int i = 0; i < 60; i++) { if (!daemon_pid()) return 0; usleep(100000); }
-        return 75;
-    }
+    if (!strcmp(argv[1], "stop")) return stop_daemon();
+    if (!strcmp(argv[1], "sync")) return interval() ? start_daemon() : stop_daemon();
+    if (!strcmp(argv[1], "install") && argc == 3) return install_payload(argv[2]);
     if (!strcmp(argv[1], "exec") && argc >= 3) return execute(argc-2, argv+2, true);
     return 64;
 }

@@ -52,6 +52,21 @@ reconcile() {
         mv -f "$STATE/migration.pending" "$STATE/migrated" || return 1
     fi
 }
+update_tick() {
+    [ -f "$BASE/active" ] || return 0
+    load_config || return 1
+    [ "$UPDATE_PAUSE" = 1 ] || return 0
+    # Periodic work must never grow into privacy/scanner/firewall maintenance.
+    [ ! -f "$STATE/migration.pending" ] || return 1
+    settings_apply
+}
+apply_and_sync() {
+    local result=0
+    reconcile || result=1
+    # Turning update pause off ends periodic work even after a partial failure.
+    "$BASE/guardd" sync || result=1
+    return "$result"
+}
 activate() {
     local input="$1" id name
     name=${input#"$BASE/request-"}; name=${name%.conf}
@@ -73,11 +88,10 @@ activate() {
         save_config || return 1
     fi
     rm -f "$input"
-    if reconcile; then "$BASE/guardd" start && "$BASE/guardd" wake; return $?; fi
-    # Persist intent and ownership when a partial application fails. A bounded
-    # maintenance cycle can retry; the UI MUST continue reporting the failure.
+    if apply_and_sync; then return 0; fi
+    # Keep intent and ownership for an explicit repair. Periodic work is
+    # restricted to updater settings and cannot hide a failed full apply.
     record_result error
-    "$BASE/guardd" start
     say_error '应用尚未完成。配置和恢复记录已保留，可修复重试，或恢复并停用。'
     return 1
 }
@@ -99,9 +113,12 @@ deactivate() {
 status() {
     local active=0 check=inactive id
     [ ! -f "$BASE/active" ] || active=1
-    printf 'VERSION=0.1.0\nACTIVE=%s\n' "$active"
+    printf 'VERSION=0.1.2\nACTIVE=%s\n' "$active"
     if [ -f "$BASE/config.conf" ]; then load_config || return 1; else import_config || return 1; fi
     emit_config
+    if [ "$active" = 1 ] && [ "$UPDATE_PAUSE" = 1 ]; then
+        printf 'MAINTENANCE=updates\n'
+    else printf 'MAINTENANCE=on-demand\n'; fi
     for id in $LEGACY; do [ ! -d "$MODS/$id" ] || printf 'LEGACY_%s=present\n' "$id"; done
     [ ! -f "$STATE/migration.pending" ] || printf 'MIGRATION=pending\n'
     [ ! -f "$STATE/migrated" ] || printf 'MIGRATION=complete\n'
@@ -124,9 +141,11 @@ case "$1" in
         import_config && emit_config;;
     apply) [ "$#" = 2 ] && activate "$2";;
     reconcile) reconcile;;
+    update-tick) update_tick;;
+    boot) [ ! -f "$BASE/active" ] || apply_and_sync;;
     repair)
-        [ -f "$BASE/active" ] || { say_error '尚未接管，请先保存并应用配置'; exit 1; }
-        install_boot && reconcile && "$BASE/guardd" start && "$BASE/guardd" wake;;
+        [ -f "$BASE/active" ] || { say_error '尚未启用，请先点击开始使用'; exit 1; }
+        install_boot && apply_and_sync;;
     deactivate) deactivate;;
     rollback) rollback_legacy;;
     log) tail -n 50 "$BASE/backend.log" 2>/dev/null;;

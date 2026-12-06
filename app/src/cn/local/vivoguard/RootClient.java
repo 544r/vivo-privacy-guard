@@ -56,7 +56,7 @@ final class RootClient {
         for (String abi : Build.SUPPORTED_ABIS) if (abi.equals("arm64-v8a")) arm64 = true;
         if (!arm64) throw new IOException("本测试版仅支持 ARM64 设备");
         if (android.os.Process.myUid() / 100000 != 0) throw new IOException("请在手机主用户中安装使用，暂不接管分身用户");
-        String[] names = {"guardd", "backend.sh", "lib.sh", "migration.sh", "boot.sh", "default.conf", "legacy-hashes.txt", "payload.sha256"};
+        String[] names = {"guardd", "backend.sh", "lib.sh", "migration.sh", "boot.sh", "install.sh", "default.conf", "legacy-hashes.txt", "payload.sha256"};
         Map<String,File> files = new LinkedHashMap<>();
         for (String name : names) files.put(name, copyAsset(name));
         File digest = files.get("payload.sha256");
@@ -66,15 +66,18 @@ final class RootClient {
         cmd.append("if [ -e ").append(BASE).append(" ]; then [ -f ").append(BASE).append("/install.marker ] || { echo '后端路径存在未知数据，拒绝覆盖'; exit 77; }; fi\n");
         cmd.append("mkdir -p ").append(BASE).append("\nchmod 700 ").append(BASE).append("\n");
         cmd.append("if [ -f ").append(BASE).append("/payload.sha256 ] && cmp -s ").append(quote(digest.getAbsolutePath())).append(' ').append(BASE).append("/payload.sha256; then exit 0; fi\n");
-        cmd.append("[ ! -f ").append(BASE).append("/active ] || { echo '后端版本不同，请先在旧 APK 恢复并停用后再升级'; exit 79; }\n");
-        cmd.append("if [ -x ").append(BASE).append("/guardd ]; then ").append(BASE).append("/guardd stop; fi\n");
         cmd.append("echo 1 > ").append(BASE).append("/install.marker\n");
+        String stage = BASE + "/update-" + UUID.randomUUID().toString().replace("-", "");
+        cmd.append("mkdir ").append(stage).append("\nchmod 700 ").append(stage).append('\n');
         for (Map.Entry<String,File> entry : files.entrySet()) {
-            String target = BASE + "/" + entry.getKey();
-            cmd.append("cp ").append(quote(entry.getValue().getAbsolutePath())).append(' ').append(target).append(".next\n");
-            cmd.append("chmod ").append(entry.getKey().equals("guardd") ? "700 " : "600 ").append(target).append(".next\n");
-            cmd.append("mv -f ").append(target).append(".next ").append(target).append('\n');
+            String target = stage + "/" + entry.getKey();
+            cmd.append("cp ").append(quote(entry.getValue().getAbsolutePath())).append(' ').append(target).append('\n');
+            cmd.append("chmod ").append(entry.getKey().equals("guardd") ? "700 " : "600 ").append(target).append('\n');
         }
+        // The staged native binary supplies the same lock as normal operations.
+        cmd.append(stage).append("/guardd install ").append(stage).append('\n');
+        for(String name : names)cmd.append("rm -f ").append(stage).append('/').append(name).append('\n');
+        cmd.append("rm -f ").append(stage).append("/backup/*\nrmdir ").append(stage).append("/backup ").append(stage).append('\n');
         run(cmd.toString()).require();
     }
     String action(String name) throws Exception {

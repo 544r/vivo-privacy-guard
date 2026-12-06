@@ -90,7 +90,9 @@ try:
     elif name=='settings':
         action,ns,key=args[:3];k=ns+':'+key
         if action=='get':print(state['settings'].get(k,'null'))
-        elif action=='put':state['settings'][k]=args[3]
+        elif action=='put':
+            if state.get('deny_setting')==k:print('denied');rc=1
+            elif state.get('ignore_setting')!=k:state['settings'][k]=args[3]
         elif action=='delete':state['settings'].pop(k,None)
         else:raise RuntimeError('settings command')
     elif name=='ps':print('PID ARGS')

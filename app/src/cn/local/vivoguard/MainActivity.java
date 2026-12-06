@@ -216,9 +216,11 @@ public final class MainActivity extends Activity {
         StringBuilder details=new StringBuilder();
         if(state!=null){
             details.append("实际检查：").append("ok".equals(state.status.get("CHECK"))?"通过":"尚未通过或未启用");
-            details.append("\n维护后台：").append("running".equals(state.status.get("DAEMON"))?"运行中":"已停止");
+            details.append("\n定时维护：").append(state.needsDaemon()?
+                ("running".equals(state.status.get("DAEMON"))?"运行中":"已停止，需修复"):"无需常驻");
+            if("updates".equals(state.status.get("MAINTENANCE")))details.append("（仅更新设置）");
             details.append("\n开机恢复：").append("installed".equals(state.status.get("BOOT"))?"已设置":"未设置或需修复");
-            details.append("\n最近维护：").append(state.status.getOrDefault("LAST_TIME",""));
+            details.append("\n最近完整应用：").append(state.status.getOrDefault("LAST_TIME",""));
             for(String key:new String[]{"FIREWALL","COMPONENTS","SETTINGS"})if("drift".equals(state.status.get(key)))details.append("\n存在差异：").append(key.equals("FIREWALL")?"网络规则":key.equals("COMPONENTS")?"组件":"更新设置");
         }else details.append("尚未读取到运行状态。");
         if(!lastError.isEmpty())details.append("\n\n最近一次未完成的操作：\n").append(lastError);showText("运行详情",details.toString());
