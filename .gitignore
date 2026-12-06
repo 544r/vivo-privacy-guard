@@ -1,0 +1,11 @@
+build/
+signing/
+dist/
+device-validation/
+.release-local/
+__pycache__/
+tests/results.json
+tests/*-results.json
+*.p12
+*.jks
+*.keystore

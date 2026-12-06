@@ -1,0 +1,4 @@
+* text=auto eol=lf
+# These files are fixtures for byte-for-byte legacy module verification.
+tests/fixtures/legacy/** -text whitespace=cr-at-eol
+*.png binary

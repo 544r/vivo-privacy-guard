@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.local.vivoguard" android:versionCode="2" android:versionName="0.1.1">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+    <application android:label="vivo 守卫工具箱" android:theme="@style/AppTheme" android:icon="@drawable/ic_guard" android:allowBackup="false" android:supportsRtl="true" android:usesCleartextTraffic="false" android:extractNativeLibs="false">
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

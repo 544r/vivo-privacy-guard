@@ -1,0 +1,6 @@
+id=zz-vivo-update-pause
+name=vivo update pause
+version=1.3
+versionCode=4
+author=544r
+description=Cuts com.bbk.updater / com.vivo.cota off the network by uid, pins the update-available flags and the red badge, and rejects the 软件参数更新 check by TLS SNI (romsp-unifyconfig.vivo.com.cn). No system files touched. State and switches live in the module WebUI (webroot), not the action button.

@@ -1,0 +1,6 @@
+id=zz-iqoo-scan-guard
+name=i管家 扫描守卫
+version=v1.0
+versionCode=1
+author=claude
+description=禁用 i管家 的病毒扫描触发组件（ScanActionReceiver / VirusScanService），阻止装包后自动扫描；不碰清理/流量/权限，可一键恢复。
