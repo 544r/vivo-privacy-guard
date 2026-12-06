@@ -82,7 +82,8 @@ final class RootClient {
     }
     String action(String name) throws Exception {
         if (!Arrays.asList("status", "preview", "repair", "deactivate", "rollback", "log").contains(name)) throw new IOException("不支持的动作");
-        return run(BASE + "/guardd exec " + name).require();
+        String prefix = Arrays.asList("repair", "deactivate", "rollback").contains(name) ? "ui " : "";
+        return run(BASE + "/guardd exec " + prefix + name).require();
     }
     String apply(Map<String,Boolean> values) throws Exception {
         String id = UUID.randomUUID().toString().replace("-", "");
@@ -95,7 +96,7 @@ final class RootClient {
         }
         String target = BASE + "/" + request.getName();
         try {
-            return run("set -e\numask 077\ncp " + quote(request.getAbsolutePath()) + " " + target + ".next\nchmod 600 " + target + ".next\nmv -f " + target + ".next " + target + "\n" + BASE + "/guardd exec apply " + target).require();
+            return run("set -e\numask 077\ncp " + quote(request.getAbsolutePath()) + " " + target + ".next\nchmod 600 " + target + ".next\nmv -f " + target + ".next " + target + "\n" + BASE + "/guardd exec ui apply " + target).require();
         } finally { request.delete(); }
     }
     static Map<String,String> parse(String text) {

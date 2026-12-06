@@ -162,11 +162,22 @@ settings_apply() {
     done
 }
 settings_check() {
-    local item ns key want failed=0
+    local item ns key want failed=0 file
+    # One snapshot per namespace avoids starting the settings command six
+    # times for a foreground check. Never reuse this across invocations or
+    # in update-tick, whose six targeted reads remain unchanged.
+    if [ "$UPDATE_PAUSE" = 1 ]; then
+        for ns in global system; do
+            settings list "$ns" > "$RUN/settings.$ns" 2>/dev/null || return 1
+        done
+    fi
     for item in $SETTINGS; do
         ns=${item%%:*}; item=${item#*:}; key=${item%%:*}; want=${item#*:}
         if [ "$UPDATE_PAUSE" = 1 ]; then
-            [ "$(settings get "$ns" "$key" 2>/dev/null)" = "$want" ] || failed=1
+            file="$RUN/settings.$ns"
+            awk -v key="$key" -v want="$want" '
+                index($0,key "=")==1 {n++;value=substr($0,length(key)+2)}
+                END {exit !(n==1 && value==want)}' "$file" || failed=1
         elif [ -f "$STATE/setting.$key" ]; then failed=1; fi
     done
     return "$failed"

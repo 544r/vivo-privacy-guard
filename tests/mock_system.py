@@ -88,8 +88,14 @@ try:
                     if val==kind and comp.startswith(pkg+'/'):print('      '+comp.split('/')[1])
         else: rc=1
     elif name=='settings':
-        action,ns,key=args[:3];k=ns+':'+key
-        if action=='get':print(state['settings'].get(k,'null'))
+        action,ns=args[:2]
+        key=args[2] if len(args)>2 else '';k=ns+':'+key
+        if action=='list':
+            if state.get('deny_settings_list')==ns:rc=1
+            else:
+                for setting,value in state['settings'].items():
+                    if setting.startswith(ns+':'):print(setting.split(':',1)[1]+'='+value)
+        elif action=='get':print(state['settings'].get(k,'null'))
         elif action=='put':
             if state.get('deny_setting')==k:print('denied');rc=1
             elif state.get('ignore_setting')!=k:state['settings'][k]=args[3]

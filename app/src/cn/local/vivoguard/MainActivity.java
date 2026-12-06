@@ -33,11 +33,11 @@ public final class MainActivity extends Activity {
     private ProgressBar progress;
     private Button setupButton;
     private boolean busy, rendering, connected, statusFresh;
-    private long lastRefresh;
+    private long lastRefresh, lastOperationMs;
     private String lastError = "";
     private String problemTitle, problemText;
     private Runnable setupAction;
-    private interface Operation { void run() throws Exception; }
+    private interface Operation { String run() throws Exception; }
 
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -135,8 +135,8 @@ public final class MainActivity extends Activity {
         menuButton.setEnabled(!busy);setupButton.setEnabled(!busy);progress.setVisibility(busy?View.VISIBLE:View.GONE);
         if(busy)setupButton.setVisibility(View.GONE);
     }
-    private void connect(){operate("正在读取…",()->root.connect());}
-    private void refresh(){operate("正在检查…",()->{});}
+    private void connect(){operate("正在读取…",()->{root.connect();return null;});}
+    private void refresh(){operate("正在检查…",()->null);}
     private void repair(){operate("正在修复…",()->root.action("repair"));}
     private void change(String key,boolean value){
         if(busy||!connected||!statusFresh||state==null||!state.active()){render();return;}
@@ -145,15 +145,20 @@ public final class MainActivity extends Activity {
     private void operate(String message,Operation operation){
         if(busy)return;
         busy=true;problemTitle=null;problemText=null;statusTitle.setText(message);statusText.setText("完成后会自动显示实际结果。");updateEnabled();
+        final long started=SystemClock.elapsedRealtime();
         WORK.execute(()->{
             String error=null;GuardState readback=null;
-            try{operation.run();}catch(Exception e){error=errorText(e);}
-            // Read even after partial failure; never report a requested switch
-            // as confirmed without consulting the backend again.
-            try{readback=GuardState.read(RootClient.parse(root.action("status")));}catch(Exception e){if(error==null)error=errorText(e);}
+            try{
+                String response=operation.run();
+                if(response!=null)readback=GuardState.read(RootClient.parse(response));
+            }catch(Exception e){error=errorText(e);}
+            // Successful changes return their actual readback under the same
+            // backend lock. Refreshes and failed changes still query afresh.
+            if(readback==null)try{readback=GuardState.read(RootClient.parse(root.action("status")));}catch(Exception e){if(error==null)error=errorText(e);}
             final GuardState observed=readback;final String problem=error;
             runOnUiThread(()->{
                 if(isDestroyed())return;
+                lastOperationMs=SystemClock.elapsedRealtime()-started;
                 busy=false;statusFresh=observed!=null;
                 if(observed!=null){state=observed;lastKnown=observed;connected=true;lastRefresh=SystemClock.elapsedRealtime();getPreferences(0).edit().putBoolean("connected_before",true).apply();}
                 if(problem!=null){
@@ -221,6 +226,7 @@ public final class MainActivity extends Activity {
             if("updates".equals(state.status.get("MAINTENANCE")))details.append("（仅更新设置）");
             details.append("\n开机恢复：").append("installed".equals(state.status.get("BOOT"))?"已设置":"未设置或需修复");
             details.append("\n最近完整应用：").append(state.status.getOrDefault("LAST_TIME",""));
+            if(lastOperationMs>0)details.append("\n本次操作耗时：").append(String.format(Locale.ROOT,"%.1f 秒",lastOperationMs/1000.0));
             for(String key:new String[]{"FIREWALL","COMPONENTS","SETTINGS"})if("drift".equals(state.status.get(key)))details.append("\n存在差异：").append(key.equals("FIREWALL")?"网络规则":key.equals("COMPONENTS")?"组件":"更新设置");
         }else details.append("尚未读取到运行状态。");
         if(!lastError.isEmpty())details.append("\n\n最近一次未完成的操作：\n").append(lastError);showText("运行详情",details.toString());

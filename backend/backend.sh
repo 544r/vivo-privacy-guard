@@ -27,10 +27,19 @@ record_result() {
     date '+%F %T' > "$STATE/last-time"
 }
 check_all() {
-    local failed=0
-    if fw_check; then echo FIREWALL=ok; else echo FIREWALL=drift; failed=1; fi
-    if components_check; then echo COMPONENTS=ok; else echo COMPONENTS=drift; failed=1; fi
-    if settings_check; then echo SETTINGS=ok; else echo SETTINGS=drift; failed=1; fi
+    local failed=0 fw_pid components_pid settings_pid
+    # These are independent observations. Keep each result separate and wait
+    # for every child while guardd still owns the operation lock.
+    ( if fw_check; then echo FIREWALL=ok; else echo FIREWALL=drift; exit 1; fi ) > "$RUN/check.firewall" &
+    fw_pid=$!
+    ( if components_check; then echo COMPONENTS=ok; else echo COMPONENTS=drift; exit 1; fi ) > "$RUN/check.components" &
+    components_pid=$!
+    ( if settings_check; then echo SETTINGS=ok; else echo SETTINGS=drift; exit 1; fi ) > "$RUN/check.settings" &
+    settings_pid=$!
+    wait "$fw_pid" || failed=1
+    wait "$components_pid" || failed=1
+    wait "$settings_pid" || failed=1
+    cat "$RUN/check.firewall" "$RUN/check.components" "$RUN/check.settings"
     return "$failed"
 }
 apply_all() {
@@ -113,7 +122,7 @@ deactivate() {
 status() {
     local active=0 check=inactive id
     [ ! -f "$BASE/active" ] || active=1
-    printf 'VERSION=0.1.2\nACTIVE=%s\n' "$active"
+    printf 'VERSION=0.1.3\nACTIVE=%s\n' "$active"
     if [ -f "$BASE/config.conf" ]; then load_config || return 1; else import_config || return 1; fi
     emit_config
     if [ "$active" = 1 ] && [ "$UPDATE_PAUSE" = 1 ]; then
@@ -123,7 +132,15 @@ status() {
     [ ! -f "$STATE/migration.pending" ] || printf 'MIGRATION=pending\n'
     [ ! -f "$STATE/migrated" ] || printf 'MIGRATION=complete\n'
     if [ "$active" = 1 ]; then
-        if check_all; then check=ok; else check=drift; fi
+        if [ "$1" = verified ] && [ -f "$RUN/readback" ]; then
+            # Only the successful UI transaction in THIS locked invocation
+            # may reuse its readback. A standalone status always reads afresh.
+            cat "$RUN/readback"
+            check=ok
+        else
+            rm -f "$RUN"/package.*
+            if check_all; then check=ok; else check=drift; fi
+        fi
         [ ! -f "$STATE/migration.pending" ] || check=pending
     fi
     printf 'CHECK=%s\n' "$check"
@@ -133,6 +150,7 @@ status() {
         if cmp -s "$BASE/boot.sh" "$SERVICE/vivo-guard-toolbox.sh"; then printf 'BOOT=installed\n'; else printf 'BOOT=changed\n'; fi
     else printf 'BOOT=absent\n'; fi
 }
+dispatch() {
 case "$1" in
     status) status;;
     preview)
@@ -151,3 +169,13 @@ case "$1" in
     log) tail -n 50 "$BASE/backend.log" 2>/dev/null;;
     *) say_error '不支持的操作'; exit 64;;
 esac
+}
+if [ "$1" = ui ]; then
+    shift
+    case "$1" in apply|repair|deactivate|rollback) ;; *) exit 64;; esac
+    result=0
+    dispatch "$@" || result=$?
+    if [ "$result" = 0 ]; then status verified || result=$?; fi
+    exit "$result"
+fi
+dispatch "$@"

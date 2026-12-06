@@ -135,6 +135,63 @@ class BackendTests(unittest.TestCase):
         self.cli('reconcile');self.assertIn('CHECK=ok',self.cli('status').stdout)
         m=self.model();m['components'][IQOO]='enabled';self.put_model(m)
         self.assertIn('CHECK=drift',self.cli('status').stdout)
+    def enable_all(self):
+        self.conf.update({key:'1' for key in self.conf});self.save_conf();(self.base/'active').touch();self.cli('repair')
+        m=self.model();m['calls']=[];m['plans']=[];self.put_model(m)
+    def test_status_batches_settings_and_remains_read_only(self):
+        self.enable_all();before=self.model();out=self.cli('status').stdout
+        self.assertIn('CHECK=ok',out)
+        m=self.model();calls=m['calls']
+        self.assertEqual([c for c in calls if c[0]=='settings'],[['settings','list','global'],['settings','list','system']])
+        self.assertEqual(len(calls),9,calls)
+        for key in ('fw','components','settings'):self.assertEqual(m[key],before[key])
+        self.assertFalse(m['plans'])
+    def test_parallel_checks_report_each_failed_layer(self):
+        self.enable_all();m=self.model()
+        m['components'][SCAN]='enabled';m['settings']['global:vivo_update_available']='1'
+        m['fw']['iptables']['filter']['VG_PRIV']=[];self.put_model(m)
+        out=self.cli('status').stdout
+        for result in ('CHECK=drift','COMPONENTS=drift','SETTINGS=drift','FIREWALL=drift'):self.assertIn(result,out)
+    def test_settings_snapshot_failure_or_missing_key_never_reports_success(self):
+        self.enable_all();original=self.model()
+        for mode in ('failed','missing','wrong','misleading-key'):
+            m=json.loads(json.dumps(original))
+            if mode=='failed':m['deny_settings_list']='system'
+            elif mode=='missing':m['settings'].pop('system:bbk_update_notice')
+            elif mode=='wrong':m['settings']['system:bbk_update_notice']='0'
+            else:
+                m['settings'].pop('system:bbk_update_notice');m['settings']['system:prefix_bbk_update_notice']='-1'
+            self.put_model(m);out=self.cli('status').stdout
+            self.assertIn('CHECK=drift',out,mode);self.assertIn('SETTINGS=drift',out,mode)
+            self.assertIn('COMPONENTS=ok',out,mode);self.assertIn('FIREWALL=ok',out,mode)
+    def test_ui_apply_returns_verified_state_without_second_full_check(self):
+        self.enable_all();request=self.base/('request-'+'f'*32+'.conf')
+        request.write_text((self.base/'config.conf').read_text().replace('SCAN_ENABLE=1','SCAN_ENABLE=0'))
+        out=self.cli('ui','apply',str(request)).stdout
+        for result in ('CHECK=ok','ACTIVE=1','SCAN_ENABLE=0','MASTER_ENABLE=1','UPDATE_PAUSE=1','BOOT=installed'):self.assertIn(result,out)
+        calls=self.model()['calls']
+        self.assertEqual(sum(c[0]=='pm' and c[1]=='list' for c in calls),1)
+        self.assertEqual(sum(c[0] in ('iptables','ip6tables') for c in calls),12)
+        self.assertEqual(sum(c[0:2]==['settings','list'] for c in calls),2)
+        self.assertEqual(sum(c[0:2]==['settings','get'] for c in calls),6)
+        self.assertEqual(self.model()['components'][SCAN],'default')
+        # The next refresh must not reuse this transaction after outside drift.
+        m=self.model();m['components'][IQOO]='enabled';m['settings']['global:vivo_update_available']='1';self.put_model(m)
+        out=self.cli('status').stdout
+        self.assertIn('CHECK=drift',out);self.assertIn('COMPONENTS=drift',out);self.assertIn('SETTINGS=drift',out)
+    def test_ui_failure_does_not_return_a_success_snapshot(self):
+        self.enable_all();m=self.model();m['settings']['global:vivo_update_available']='1'
+        m['ignore_setting']='global:vivo_update_available';self.put_model(m)
+        failed=self.cli('ui','repair',ok=False)
+        self.assertNotEqual(failed.returncode,0);self.assertNotIn('CHECK=ok',failed.stdout)
+        out=self.cli('status').stdout
+        self.assertIn('CHECK=drift',out);self.assertIn('SETTINGS=drift',out)
+        self.assertIn('UPDATE_PAUSE=1',out)
+    def test_ui_deactivate_returns_inactive_state_after_restore(self):
+        self.enable_all();out=self.cli('ui','deactivate').stdout
+        for result in ('ACTIVE=0','CHECK=inactive','BOOT=absent','MASTER_ENABLE=0','UPDATE_PAUSE=0','SCAN_ENABLE=0'):self.assertIn(result,out)
+        self.assertEqual(self.model()['fw'],BASE_MODEL['fw'])
+        self.assertEqual(self.model()['settings'],{})
     def test_legacy_chain_cleanup_leaves_proxy_intact(self):
         self.legacy();m=self.model()
         for fam in m['fw'].values():
